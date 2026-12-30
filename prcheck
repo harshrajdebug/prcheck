@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Check a pull request before you open it.
+
+  prcheck length OWNER/REPO FILE         is the description as long as the ones the project merges?
+  prcheck search OWNER/REPO WORD [WORD]  did somebody already report or fix this?
+
+It only reads from GitHub, through the gh command. It never posts anything.
+"""
+import argparse
+import json
+import re
+import statistics
+import subprocess
+import sys
+
+MIN_SAMPLE = 5
+INSIDERS = ("OWNER", "MEMBER", "COLLABORATOR")
+
+
+class ApiError(Exception):
+    pass
+
+
+def api(path, **params):
+    """Send a GET request to the GitHub API with gh and return the parsed JSON."""
+    cmd = ["gh", "api", "--method", "GET", path]
+    for key, value in params.items():
+        cmd += ["--raw-field", f"{key}={value}"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, encoding="utf-8", timeout=60)
+    except FileNotFoundError:
+        raise ApiError("the gh command is not installed, see https://cli.github.com")
+    except subprocess.TimeoutExpired:
+        raise ApiError("GitHub did not answer in 60 seconds")
+    if out.returncode:
+        raise ApiError(out.stderr.strip() or "gh api failed")
+    return json.loads(out.stdout)
+
+
+def merged_outside(pulls, me):
+    """Keep merged pull requests by people from outside of the project, without bots and yourself."""
+    return [
+        p for p in pulls
+        if p["merged_at"] and p["user"] and p["user"]["type"] != "Bot"
+        and p["author_association"] not in INSIDERS
+        and p["user"]["login"].lower() != me.lower()
+    ]
+
+
+def body_length(pull):
+    return len((pull["body"] or "").replace("\r\n", "\n").strip())
+
+
+def cmd_length(args):
+    with open(args.file, encoding="utf-8") as f:
+        ours = len(f.read().strip())
+    pulls = api(f"repos/{args.repo}/pulls", state="closed", sort="updated", direction="desc", per_page=100)
+    lengths = sorted(body_length(p) for p in merged_outside(pulls, api("user")["login"]))
+    if len(lengths) < MIN_SAMPLE:
+        print(f"Only {len(lengths)} merged outside pull requests in the last {len(pulls)} closed ones. Compare by hand.")
+        return 2
+    median = statistics.median(lengths)
+    shorter = sum(n < ours for n in lengths)
+    print(f"Yours: {ours} characters")
+    print(f"Merged outside pull requests: median {median:.0f}, shortest {lengths[0]}, longest {lengths[-1]}")
+    print(f"{shorter} of {len(lengths)} are shorter than yours")
+    if ours > args.max_ratio * median:
+        print(f"LONG: more than {args.max_ratio:g} times the median")
+        return 1
+    print("OK")
+    return 0
+
+
+def state_of(item):
+    if item.get("pull_request", {}).get("merged_at"):
+        return "merged"
+    return item["state"]
+
+
+def cmd_search(args):
+    found = 0
+    for word in args.words:
+        phrase = word.replace('"', " ").strip()
+        for kind, name in (("pr", "Pull requests"), ("issue", "Issues")):
+            result = api("search/issues", q=f'repo:{args.repo} is:{kind} "{phrase}"',
+                         sort="updated", order="desc", per_page=args.limit)
+            found += result["total_count"]
+            note = " (GitHub's search timed out, some may be missing)" if result["incomplete_results"] else ""
+            print(f"{name} with \"{phrase}\": {result['total_count']}{note}")
+            for item in result["items"]:
+                author = item["user"]["login"] if item["user"] else "ghost"
+                print(f"  {state_of(item):6} {item['updated_at'][:10]}  #{item['number']}  {item['title']} ({author})")
+    if found:
+        print("Read these first, one of them may already cover your change.")
+        return 1
+    print("Nothing found. Try other words too, people describe the same problem differently.")
+    return 0
+
+
+def repo_name(value):
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", value):
+        raise argparse.ArgumentTypeError("write it as OWNER/REPO")
+    return value
+
+
+def search_word(value):
+    if not value.replace('"', " ").strip():
+        raise argparse.ArgumentTypeError("the search words are empty")
+    return value
+
+
+def limit(value):
+    if not value.isdigit() or not 1 <= int(value) <= 100:
+        raise argparse.ArgumentTypeError("use a number from 1 to 100")
+    return int(value)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="prcheck", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("length", help="compare the length of your description with merged ones")
+    p.add_argument("repo", type=repo_name)
+    p.add_argument("file")
+    p.add_argument("--max-ratio", type=float, default=1.25, help="how many times the median is too long (default 1.25)")
+    p.set_defaults(run=cmd_length)
+    p = sub.add_parser("search", help="look for issues and pull requests on the same topic")
+    p.add_argument("repo", type=repo_name)
+    p.add_argument("words", nargs="+", type=search_word, metavar="WORD")
+    p.add_argument("--limit", type=limit, default=10, help="results to list per search (default 10)")
+    p.set_defaults(run=cmd_search)
+    args = parser.parse_args(argv)
+    try:
+        return args.run(args)
+    except (ApiError, OSError, UnicodeDecodeError) as e:
+        print(f"prcheck: {e}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
