@@ -1,5 +1,7 @@
 # prcheck
 
+[![test](https://github.com/harshrajdebug/prcheck/actions/workflows/test.yml/badge.svg)](https://github.com/harshrajdebug/prcheck/actions/workflows/test.yml)
+
 Check a pull request before you open it.
 
 - **Rules:** what does the project say about AI tools, sign-off, issues and changelogs?
