@@ -1,26 +1,51 @@
 #!/usr/bin/env python3
 """Check a pull request before you open it.
 
+  prcheck rules OWNER/REPO               what does the project ask from contributors?
+  prcheck stats OWNER/REPO               how often, and how fast, are outside pull requests merged?
+  prcheck template OWNER/REPO FILE       does the description have the sections of the template?
   prcheck length OWNER/REPO FILE         is the description as long as the ones the project merges?
   prcheck search OWNER/REPO WORD [WORD]  did somebody already report or fix this?
+  prcheck all OWNER/REPO FILE [WORD]     run all of them
 
 It only reads from GitHub, through the gh command. It never posts anything.
 """
 import argparse
+import base64
+import datetime
+import functools
 import json
 import re
 import statistics
 import subprocess
 import sys
+import urllib.parse
 
 MIN_SAMPLE = 5
 INSIDERS = ("OWNER", "MEMBER", "COLLABORATOR")
+FILES = (
+    ("Contributing guide", r"contributing(\.\w+)?"),
+    ("Security policy", r"security(\.\w+)?"),
+    ("AI policy", r"(ai|llm|generative)[-_ ]?(ai[-_ ]?)?(policy|usage|contributions?|guidelines)(\.\w+)?"),
+    ("Pull request template", r"pull_request_template(\.\w+)?"),
+)
+TOPICS = (
+    ("AI tools", r"\bAI\b|\bLLMs?\b|(?i:\bgenerative\b|\bcopilot\b|\bchatgpt\b)"),
+    ("Sign-off or CLA", r"(?i:sign(ed)?-?off|\bDCO\b|\bCLAs?\b|contributor license)"),
+    ("Issue first", r"(?i:(open|create|file|discuss)\b.{0,40}\bissue\b.{0,40}\b(before|first)\b|\b(before|first)\b.{0,60}\b(open|create|file|discuss)\b.{0,40}\bissue\b)"),
+    ("Changelog", r"(?i:change-?log|release[- ]notes?|news fragment)"),
+)
 
 
 class ApiError(Exception):
     pass
 
 
+class NotFound(ApiError):
+    pass
+
+
+@functools.lru_cache(maxsize=None)
 def api(path, **params):
     """Send a GET request to the GitHub API with gh and return the parsed JSON."""
     cmd = ["gh", "api", "--method", "GET", path]
@@ -32,9 +57,16 @@ def api(path, **params):
         raise ApiError("the gh command is not installed, see https://cli.github.com")
     except subprocess.TimeoutExpired:
         raise ApiError("GitHub did not answer in 60 seconds")
+    if out.returncode and "HTTP 404" in out.stderr:
+        raise NotFound(f"GitHub has no {path}, or you can't see it")
     if out.returncode:
         raise ApiError(out.stderr.strip() or "gh api failed")
     return json.loads(out.stdout)
+
+
+def clean(text):
+    """Remove control characters, so that text from GitHub can't change your terminal."""
+    return "".join(c for c in text if c.isprintable())
 
 
 def merged_outside(pulls, me):
@@ -51,10 +83,133 @@ def body_length(pull):
     return len((pull["body"] or "").replace("\r\n", "\n").strip())
 
 
+def closed_pulls(repo):
+    return api(f"repos/{repo}/pulls", state="closed", sort="updated", direction="desc", per_page=100)
+
+
+def project_files(repo):
+    """Find the files GitHub shows to contributors. Like GitHub, use the owner's .github repository for what's missing."""
+    api(f"repos/{repo}")
+    found = {}
+    for source in (repo, repo.split("/")[0] + "/.github"):
+        here = {}
+        for folder in (".github", "", "docs"):
+            try:
+                entries = api(f"repos/{source}/contents/{folder}")
+            except NotFound:
+                continue
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if entry["type"] == "dir" and entry["name"].lower() == "pull_request_template":
+                    templates = [e for e in api(f"repos/{source}/contents/{urllib.parse.quote(entry['path'])}")
+                                 if e["name"].lower().endswith((".md", ".txt"))]
+                    if templates:
+                        here.setdefault("Pull request template", []).extend((source, e) for e in templates)
+                    continue
+                for name, pattern in FILES:
+                    if entry["type"] != "dir" and re.fullmatch(pattern, entry["name"], re.I):
+                        here.setdefault(name, []).append((source, entry))
+        for name, entries in here.items():
+            found.setdefault(name, entries)
+    return found
+
+
+def read_file(source, entry):
+    data = api(f"repos/{source}/contents/{urllib.parse.quote(entry['path'])}")
+    return base64.b64decode(data["content"]).decode("utf-8", "replace")
+
+
+def without_comments(text):
+    return re.sub(r"<!--.*?(-->|\Z)", "", text, flags=re.S)
+
+
+def headings(text):
+    """Return the Markdown headings, without the ones in comments and code blocks."""
+    text = re.sub(r"^ {0,3}(```|~~~).*?(^ {0,3}\1|\Z)", "", without_comments(text.replace("\r\n", "\n")), flags=re.S | re.M)
+    return [h.strip() for h in re.findall(r"^ {0,3}#{1,6}[ \t]+(.+?)[ \t#]*$", text, re.M)]
+
+
+def plain(heading):
+    return " ".join(re.findall(r"\w+", heading.lower()))
+
+
+def cmd_rules(args):
+    files = project_files(args.repo)
+    texts = []
+    for name, _ in FILES:
+        if name not in files:
+            print(f"{name}: not found")
+        for source, entry in files.get(name, []):
+            print(f"{name}: {entry['html_url']}")
+            if name != "Security policy":
+                texts.append((entry["path"], read_file(source, entry)))
+    for topic, pattern in TOPICS:
+        lines = []
+        for path, text in texts:
+            # A template often explains its rules in comments, so those lines count too.
+            lines += [(path, number, line.strip()) for number, line in enumerate(text.splitlines(), 1) if re.search(pattern, line)]
+        print(f"\n{topic}: {'not mentioned in these files' if not lines else ''}".rstrip())
+        for path, number, line in lines[:args.lines]:
+            line = clean(line)
+            print(f"  {path}:{number}: {line if len(line) <= 200 else line[:197] + '...'}")
+        if len(lines) > args.lines:
+            print(f"  and {len(lines) - args.lines} more lines")
+    commits = [c for c in api(f"repos/{args.repo}/commits", per_page=50) if len(c["parents"]) < 2]
+    signed = sum(bool(re.search(r"^signed-off-by:", c["commit"]["message"], re.I | re.M)) for c in commits)
+    print(f"\nSigned-off commits: {signed} of the last {len(commits)}, without merges")
+    return 0
+
+
+def cmd_stats(args):
+    pulls = closed_pulls(args.repo)
+    me = api("user")["login"]
+    # merged_outside() skips the ones that weren't merged, so mark them as merged to count all of them.
+    outside = merged_outside([dict(p, merged_at=p["merged_at"] or p["closed_at"]) for p in pulls], me)
+    merged = merged_outside(pulls, me)
+    if len(outside) < MIN_SAMPLE:
+        print(f"Only {len(outside)} outside pull requests in the last {len(pulls)} closed ones. That's too few to say anything.")
+        return 2
+    print(f"Outside pull requests: {len(merged)} of {len(outside)} were merged ({100 * len(merged) / len(outside):.0f}%)")
+    if merged:
+        days = statistics.median((when(p["merged_at"]) - when(p["created_at"])).total_seconds() / 86400 for p in merged)
+        print(f"Half of the merged ones took less than {days:.1f} days")
+    return 0
+
+
+def when(value):
+    return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+
+
+def cmd_template(args):
+    with open(args.file, encoding="utf-8") as f:
+        ours = {plain(h) for h in headings(f.read())}
+    templates = project_files(args.repo).get("Pull request template")
+    if not templates:
+        print("The project has no pull request template.")
+        return 0
+    results = []
+    for source, entry in templates:
+        wanted = headings(read_file(source, entry))
+        results.append(([h for h in wanted if plain(h) not in ours], len(wanted), entry))
+    # Some projects have several templates and expect one of them.
+    missing, total, entry = min(results, key=lambda r: (len(r[0]) / r[1] if r[1] else 1, len(r[0])))
+    print(f"Template: {entry['html_url']}")
+    if not total:
+        print("It has no headings to compare. Read it by hand.")
+        return 2
+    print(f"{total - len(missing)} of its {total} sections are in your description")
+    for heading in missing:
+        print(f"  missing: {clean(heading)}")
+    if missing:
+        print("Some sections may be optional, the template says which ones.")
+    return 1 if missing else 0
+
+
 def cmd_length(args):
     with open(args.file, encoding="utf-8") as f:
         ours = len(f.read().strip())
-    pulls = api(f"repos/{args.repo}/pulls", state="closed", sort="updated", direction="desc", per_page=100)
+    pulls = closed_pulls(args.repo)
     lengths = sorted(body_length(p) for p in merged_outside(pulls, api("user")["login"]))
     if len(lengths) < MIN_SAMPLE:
         print(f"Only {len(lengths)} merged outside pull requests in the last {len(pulls)} closed ones. Compare by hand.")
@@ -89,12 +244,23 @@ def cmd_search(args):
             print(f"{name} with \"{phrase}\": {result['total_count']}{note}")
             for item in result["items"]:
                 author = item["user"]["login"] if item["user"] else "ghost"
-                print(f"  {state_of(item):6} {item['updated_at'][:10]}  #{item['number']}  {item['title']} ({author})")
+                print(f"  {state_of(item):6} {item['updated_at'][:10]}  #{item['number']}  {clean(item['title'])} ({author})")
     if found:
         print("Read these first, one of them may already cover your change.")
         return 1
     print("Nothing found. Try other words too, people describe the same problem differently.")
     return 0
+
+
+def cmd_all(args):
+    steps = [("Rules", cmd_rules), ("Stats", cmd_stats), ("Template", cmd_template), ("Length", cmd_length)]
+    if args.words:
+        steps.append(("Search", cmd_search))
+    codes = []
+    for title, step in steps:
+        print(f"{'' if not codes else chr(10)}== {title} ==", flush=True)
+        codes.append(step(args))
+    return 1 if 1 in codes else 0
 
 
 def repo_name(value):
@@ -119,16 +285,26 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="prcheck", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("length", help="compare the length of your description with merged ones")
-    p.add_argument("repo", type=repo_name)
-    p.add_argument("file")
-    p.add_argument("--max-ratio", type=float, default=1.25, help="how many times the median is too long (default 1.25)")
-    p.set_defaults(run=cmd_length)
-    p = sub.add_parser("search", help="look for issues and pull requests on the same topic")
-    p.add_argument("repo", type=repo_name)
-    p.add_argument("words", nargs="+", type=search_word, metavar="WORD")
-    p.add_argument("--limit", type=limit, default=10, help="results to list per search (default 10)")
-    p.set_defaults(run=cmd_search)
+    for name, run, needs, text in (
+        ("rules", cmd_rules, "", "show the rules for contributors"),
+        ("stats", cmd_stats, "", "show how outside pull requests do"),
+        ("template", cmd_template, "file", "compare your description with the template"),
+        ("length", cmd_length, "file", "compare the length of your description with merged ones"),
+        ("search", cmd_search, "words", "look for issues and pull requests on the same topic"),
+        ("all", cmd_all, "file words", "run all of the checks"),
+    ):
+        p = sub.add_parser(name, help=text)
+        p.set_defaults(run=run)
+        p.add_argument("repo", type=repo_name, metavar="OWNER/REPO")
+        if "file" in needs:
+            p.add_argument("file", metavar="FILE", help="your description, as a text file")
+        if "words" in needs:
+            p.add_argument("words", nargs="*" if name == "all" else "+", type=search_word, metavar="WORD")
+            p.add_argument("--limit", type=limit, default=10, help="results to list per search (default 10)")
+        if name in ("rules", "all"):
+            p.add_argument("--lines", type=limit, default=5, help="lines to show per topic (default 5)")
+        if name in ("length", "all"):
+            p.add_argument("--max-ratio", type=float, default=1.25, help="how many times the median is too long (default 1.25)")
     args = parser.parse_args(argv)
     try:
         return args.run(args)
